@@ -15,8 +15,10 @@ import (
 	transferlocal "github.com/containerd/containerd/v2/core/transfer/local"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	contentlocal "github.com/containerd/containerd/v2/plugins/content/local"
+	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/reproducible-containers/diffoci/cmd/diffoci/backend"
 	"github.com/reproducible-containers/diffoci/pkg/envutil"
 	"github.com/spf13/cobra"
@@ -56,12 +58,10 @@ func New(cmd *cobra.Command) (backend.Backend, error) {
 		}
 	}
 	b := &localBackend{
-		ns: "diffoci",
+		ns:     "diffoci",
+		labels: &labelStore{dir: labelsDir},
 	}
-	labelStore := &labelStore{
-		dir: labelsDir,
-	}
-	b.contentStore, err = contentlocal.NewLabeledStore(dir, labelStore)
+	b.contentStore, err = contentlocal.NewLabeledStore(dir, b.labels)
 	if err != nil {
 		return nil, err
 	}
@@ -85,6 +85,7 @@ func New(cmd *cobra.Command) (backend.Backend, error) {
 type localBackend struct {
 	ns           string
 	db           *metadata.DB
+	labels       *labelStore
 	contentStore content.Store
 	imageStore   images.Store
 	transferrer  transfer.Transferrer
@@ -113,7 +114,50 @@ func (b *localBackend) Transfer(ctx context.Context, source interface{}, destina
 }
 
 func (b *localBackend) MaybeGC(ctx context.Context) error {
-	_, err := b.db.GarbageCollect(ctx)
+	// Transfers write directly to the filesystem store, so metadata GC alone
+	// cannot reclaim blobs. The open Bolt database serializes local commands.
+	ctx = b.Context(ctx)
+	remaining, err := b.imageStore.List(ctx)
+	if err != nil {
+		return err
+	}
+	reachable := make(map[digest.Digest]bool)
+	mark := images.HandlerFunc(func(ctx context.Context, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+		if reachable[desc.Digest] {
+			return nil, nil
+		}
+		reachable[desc.Digest] = true
+		children, err := images.Children(ctx, b.contentStore, desc)
+		if errdefs.IsNotFound(err) {
+			// An index can reference platforms that were never downloaded.
+			return nil, nil
+		}
+		return children, err
+	})
+	for _, image := range remaining {
+		if err := images.Walk(ctx, mark, image.Target); err != nil {
+			return err
+		}
+	}
+
+	var unused []digest.Digest
+	if err := b.contentStore.Walk(ctx, func(info content.Info) error {
+		if !reachable[info.Digest] {
+			unused = append(unused, info.Digest)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, d := range unused {
+		if err := b.contentStore.Delete(ctx, d); err != nil {
+			return err
+		}
+		if err := b.labels.Set(d, nil); err != nil {
+			return err
+		}
+	}
+	_, err = b.db.GarbageCollect(ctx)
 	return err
 }
 
